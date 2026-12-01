@@ -277,7 +277,7 @@ describe("filterFiles", () => {
         ["a leading whitespace-only entry", " , a/**,b/**"],
     ])(
         "should ignore empty entries in comma-separated globs (%s)",
-        (_, globsRaw) => {
+        (_name, globsRaw) => {
             // Arrange
             const inputFiles = ["a/x.ts", "b/y.ts", "c/z.ts"];
 
@@ -286,6 +286,23 @@ describe("filterFiles", () => {
 
             // Assert
             expect(result).toEqual(["a/x.ts", "b/y.ts"]);
+        },
+    );
+
+    it.each([
+        ["consecutive commas", "ts,,js"],
+        ["a trailing comma and space", "ts,js, "],
+    ])(
+        "should ignore empty entries in comma-separated extensions (%s)",
+        (_name, extensionsRaw) => {
+            // Arrange
+            const inputFiles = ["a.ts", "b.js", "c.css"];
+
+            // Act
+            const result = filterFiles({extensionsRaw, inputFiles, core});
+
+            // Assert
+            expect(result).toEqual(["a.ts", "b.js"]);
         },
     );
 });
