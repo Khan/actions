@@ -242,4 +242,67 @@ describe("filterFiles", () => {
         // Assert
         expect(result).toEqual([]);
     });
+
+    it("should ignore a trailing newline in multiline globs", () => {
+        // Arrange
+        const inputFiles = [
+            "src/a.spec.ts",
+            "src/a.ts",
+            "dev/cypress/e2e/b.ts",
+        ];
+        const globsRaw = "**/*.spec.ts\n**/*.*-spec.ts\ndev/cypress/e2e/**\n";
+
+        // Act
+        const result = filterFiles({globsRaw, inputFiles, core});
+
+        // Assert
+        expect(result).toEqual(["src/a.spec.ts", "dev/cypress/e2e/b.ts"]);
+    });
+
+    it("should ignore blank and whitespace-only lines in multiline globs", () => {
+        // Arrange
+        const inputFiles = ["a/x.ts", "b/y.ts", "c/z.ts"];
+        const globsRaw = "a/**\n\n   \nb/**\n";
+
+        // Act
+        const result = filterFiles({globsRaw, inputFiles, core});
+
+        // Assert
+        expect(result).toEqual(["a/x.ts", "b/y.ts"]);
+    });
+
+    it.each([
+        ["consecutive commas", "a/**,,b/**"],
+        ["a trailing comma and space", "a/**,b/**, "],
+        ["a leading whitespace-only entry", " , a/**,b/**"],
+    ])(
+        "should ignore empty entries in comma-separated globs (%s)",
+        (_name, globsRaw) => {
+            // Arrange
+            const inputFiles = ["a/x.ts", "b/y.ts", "c/z.ts"];
+
+            // Act
+            const result = filterFiles({globsRaw, inputFiles, core});
+
+            // Assert
+            expect(result).toEqual(["a/x.ts", "b/y.ts"]);
+        },
+    );
+
+    it.each([
+        ["consecutive commas", "ts,,js"],
+        ["a trailing comma and space", "ts,js, "],
+    ])(
+        "should ignore empty entries in comma-separated extensions (%s)",
+        (_name, extensionsRaw) => {
+            // Arrange
+            const inputFiles = ["a.ts", "b.js", "c.css"];
+
+            // Act
+            const result = filterFiles({extensionsRaw, inputFiles, core});
+
+            // Assert
+            expect(result).toEqual(["a.ts", "b.js"]);
+        },
+    );
 });

@@ -77,7 +77,9 @@ const parseList = (raw: string): string[] => {
     if (bracketCount !== 0) {
         throw err;
     }
-    return list.map((item) => item.trim());
+    // Drop empty entries (e.g. from `a,,b` or a trailing `, `), since
+    // picomatch throws on an empty pattern.
+    return list.map((item) => item.trim()).filter((item) => item.length > 0);
 };
 
 const filterFiles = ({
