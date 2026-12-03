@@ -1,5 +1,12 @@
 # check-for-changeset
 
+## 2.0.2
+
+### Patch Changes
+
+-   Updated dependencies [5655b68]
+    -   filter-files@3.0.1
+
 ## 2.0.1
 
 ### Patch Changes
