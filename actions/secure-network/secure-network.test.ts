@@ -20,7 +20,9 @@ const {
     stripWildcard,
     mapWithConcurrency,
     verifyDomains,
-    buildRuleRemovalCommands,
+    planExitCleanup,
+    UNBOUND_MAX_NEGATIVE_TTL_S,
+    VERIFY_RETRY_DELAY_MS,
 } = require("./secure-network.js");
 
 // ---------------------------------------------------------------------------
@@ -582,7 +584,7 @@ describe("buildUnboundConf", () => {
         expect(result.match(/forward-addr: 1\.1\.1\.1$/gm)).toHaveLength(1);
     });
 
-    it("should enable unbound-control on a local socket without TLS", () => {
+    it("should cap how long negative answers are cached", () => {
         // Arrange
         const upstreamIps = ["10.0.0.1"];
 
@@ -590,9 +592,32 @@ describe("buildUnboundConf", () => {
         const result = buildUnboundConf(upstreamIps);
 
         // Assert
-        expect(result).toContain("control-enable: yes");
-        expect(result).toMatch(/control-interface: \/run\/\S+\.ctl/);
-        expect(result).toContain("control-use-cert: no");
+        expect(result).toContain(
+            `cache-max-negative-ttl: ${UNBOUND_MAX_NEGATIVE_TTL_S}`,
+        );
+    });
+
+    it("should expire a negative answer before the first DNS check retry", () => {
+        // Arrange
+        const maxNegativeTtlMs = UNBOUND_MAX_NEGATIVE_TTL_S * 1000;
+
+        // Act
+        const expiresBeforeRetry = maxNegativeTtlMs < VERIFY_RETRY_DELAY_MS;
+
+        // Assert
+        expect(expiresBeforeRetry).toBe(true);
+    });
+
+    it("should not enable unbound-control", () => {
+        // Arrange
+        const upstreamIps = ["10.0.0.1"];
+
+        // Act
+        const result = buildUnboundConf(upstreamIps);
+
+        // Assert
+        expect(result).not.toContain("remote-control:");
+        expect(result).not.toContain("control-enable");
     });
 });
 
@@ -923,53 +948,30 @@ describe("verifyDomains", () => {
 });
 
 // ---------------------------------------------------------------------------
-// buildRuleRemovalCommands
+// planExitCleanup
 // ---------------------------------------------------------------------------
 
-describe("buildRuleRemovalCommands", () => {
-    it("should delete each added rule, newest first", () => {
-        // Arrange
-        const rules = [
-            {
-                table: "iptables",
-                spec: "-p udp -d 127.0.0.1 --dport 53 -j ACCEPT",
-            },
-            {table: "iptables", spec: "-p udp --dport 53 -j REJECT"},
-            {table: "ip6tables", spec: "-p udp --dport 53 -j DROP"},
-        ];
+describe("planExitCleanup", () => {
+    it.each([
+        [0, false, false, "none"],
+        [0, true, false, "none"],
+        [0, true, true, "none"],
+        [1, false, false, "none"],
+        [1, true, false, "restore"],
+        [1, true, true, "keep-lockdown"],
+        [2, true, true, "keep-lockdown"],
+        [1, false, true, "keep-lockdown"],
+    ])(
+        "exit %d, backed up %s, lockdown started %s: %s",
+        (code, resolvConfBackedUp, lockdownStarted, expected) => {
+            // Arrange
+            const state = {resolvConfBackedUp, lockdownStarted};
 
-        // Act
-        const result = buildRuleRemovalCommands(rules);
+            // Act
+            const result = planExitCleanup(code, state);
 
-        // Assert
-        expect(result).toEqual([
-            "ip6tables -D OUTPUT -p udp --dport 53 -j DROP",
-            "iptables -D OUTPUT -p udp --dport 53 -j REJECT",
-            "iptables -D OUTPUT -p udp -d 127.0.0.1 --dport 53 -j ACCEPT",
-        ]);
-    });
-
-    it("should return no commands when no rules were added", () => {
-        // Arrange
-
-        // Act
-        const result = buildRuleRemovalCommands([]);
-
-        // Assert
-        expect(result).toEqual([]);
-    });
-
-    it("should not change the given list", () => {
-        // Arrange
-        const rules = [
-            {table: "iptables", spec: "a"},
-            {table: "iptables", spec: "b"},
-        ];
-
-        // Act
-        buildRuleRemovalCommands(rules);
-
-        // Assert
-        expect(rules.map((r) => r.spec)).toEqual(["a", "b"]);
-    });
+            // Assert
+            expect(result).toBe(expected);
+        },
+    );
 });

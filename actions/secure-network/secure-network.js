@@ -36,7 +36,7 @@
  */
 
 /* eslint-disable no-console */
-const {execFile, execFileSync, execSync} = require("node:child_process");
+const {execFile, execSync} = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
@@ -49,15 +49,26 @@ const DNS_CONCURRENCY = 16;
 // the `fallback-dns` input) and for DoH blocking.
 const CLOUDFLARE_DNS_IPS = ["1.1.1.1", "1.0.0.1"];
 
-// Final DNS check: try each domain up to this many times. Before retry N,
-// wait VERIFY_RETRY_DELAY_MS * N (2 s, then 4 s).
+// Final DNS check: look up each domain at most this many times in total
+// (so 2 retries). Before retry N, wait VERIFY_RETRY_DELAY_MS * N (2 s, then
+// 4 s).
 const VERIFY_ATTEMPTS = 3;
 const VERIFY_RETRY_DELAY_MS = 2000;
 
-// Local control socket for unbound-control. A unix socket needs no TLS keys,
-// so we can flush a cached negative answer before we retry a lookup.
+// Longest time (seconds) Unbound keeps a negative answer (NXDOMAIN/NODATA).
+// Without this, `cache-min-ttl` holds a negative answer for an hour, so a
+// retry reads the cached NXDOMAIN instead of asking the upstream again.
+// Keep it shorter than VERIFY_RETRY_DELAY_MS so every retry asks the upstream.
+const UNBOUND_MAX_NEGATIVE_TTL_S = 1;
+
 const UNBOUND_CONF_PATH = "/etc/unbound/unbound.conf";
-const UNBOUND_CONTROL_SOCKET = "/run/secure-network-unbound.ctl";
+
+// Files made immutable once the lockdown is in place.
+const LOCKED_FILES = [
+    UNBOUND_CONF_PATH,
+    "/etc/unbound/allowlist.conf",
+    "/etc/resolv.conf",
+];
 
 // DoH provider IPs to block via iptables.
 const DOH_PROVIDER_IPV4 = {
@@ -271,15 +282,11 @@ function buildUnboundConf(upstreamIps, fallbackIps = CLOUDFLARE_DNS_IPS) {
     rrset-cache-size: 8m
     prefetch: yes
     cache-min-ttl: 3600
+    cache-max-negative-ttl: ${UNBOUND_MAX_NEGATIVE_TTL_S}
     logfile: "/tmp/unbound.log"
     verbosity: 3
     log-queries: yes
     include: "/etc/unbound/allowlist.conf"
-
-remote-control:
-    control-enable: yes
-    control-interface: ${UNBOUND_CONTROL_SOCKET}
-    control-use-cert: no
 
 forward-zone:
     name: "."
@@ -337,7 +344,7 @@ async function mapWithConcurrency(items, limit, fn) {
 /**
  * Look up each domain. Retry the ones that fail, up to `attempts` lookups in
  * all. Before retry N, wait `delayMs * N`, then call `beforeRetry` with the
- * failed domains (to flush cached negative answers).
+ * failed domains (for logging).
  * @param {string[]} domains
  * @param {object} opts
  * @param {(domain: string) => Promise<boolean>} opts.lookup
@@ -384,16 +391,32 @@ async function verifyDomains(
 }
 
 /**
- * Return the commands that delete the given firewall rules, newest first.
- * Each command deletes one rule that this script appended, so rules that
- * were there before the script ran stay as they were.
- * @param {{table: string, spec: string}[]} rules
- * @returns {string[]}
+ * Decide what the exit handler does about the DNS lockdown. It fails closed:
+ * it never removes a firewall rule, and once the lockdown has started it
+ * never points /etc/resolv.conf back at the upstream.
+ *
+ * - "none": the run succeeded, or failed before /etc/resolv.conf was backed
+ *   up (nothing to undo).
+ * - "restore": the run failed before the first firewall rule was added.
+ *   Nothing is locked down yet, so restoring the original /etc/resolv.conf
+ *   opens nothing.
+ * - "keep-lockdown": the run failed after the lockdown started. Keep the
+ *   firewall rules and keep /etc/resolv.conf pointed at Unbound (127.0.0.1).
+ *   If Unbound is answering, allowlisted hosts (GitHub included) still
+ *   resolve, so later steps can finish and the job ends promptly.
+ *
+ * @param {number} code  Process exit code.
+ * @param {{resolvConfBackedUp: boolean, lockdownStarted: boolean}} state
+ * @returns {"none" | "restore" | "keep-lockdown"}
  */
-function buildRuleRemovalCommands(rules) {
-    return [...rules]
-        .reverse()
-        .map(({table, spec}) => `${table} -D OUTPUT ${spec}`);
+function planExitCleanup(code, {resolvConfBackedUp, lockdownStarted}) {
+    if (code === 0) {
+        return "none";
+    }
+    if (lockdownStarted) {
+        return "keep-lockdown";
+    }
+    return resolvConfBackedUp ? "restore" : "none";
 }
 
 // ---------------------------------------------------------------------------
@@ -421,45 +444,23 @@ function digAsync(args) {
     });
 }
 
-// Every OUTPUT rule this script appends, so the exit handler can delete
-// them if setup fails.
-const addedFirewallRules = [];
-
-/**
- * Append a rule to the OUTPUT chain and remember it.
- * @param {"iptables" | "ip6tables"} table
- * @param {string} spec
- */
-function addFirewallRule(table, spec) {
-    run(`${table} -A OUTPUT ${spec}`);
-    addedFirewallRules.push({table, spec});
-}
-
 function blockDoH(table, action, ips) {
     for (const ip of ips) {
-        addFirewallRule(table, `-d ${ip} -p tcp --dport 443 -j ${action}`);
+        run(`${table} -A OUTPUT -d ${ip} -p tcp --dport 443 -j ${action}`);
     }
 }
 
 /**
- * Flush cached answers for the given domains from Unbound, so a retry asks
- * the upstream again instead of reading a cached NXDOMAIN. Best-effort.
- * @param {string[]} domains
+ * Returns true if Unbound on 127.0.0.1 answers a lookup for github.com.
+ * @returns {boolean}
  */
-function flushUnboundCache(domains) {
-    const control = (args) =>
-        execFileSync("unbound-control", ["-c", UNBOUND_CONF_PATH, ...args], {
-            stdio: "pipe",
-        });
+function unboundAnswers() {
     try {
-        control(["flush_negative"]);
-        for (const domain of domains) {
-            control(["flush", domain]);
-        }
-    } catch (err) {
-        console.log(
-            `  WARN: unbound-control flush failed (${err.message.trim()}); retrying anyway.`,
+        return !!runQuiet(
+            "dig @127.0.0.1 github.com A +short +timeout=2 +retry=0",
         );
+    } catch (_) {
+        return false;
     }
 }
 
@@ -468,26 +469,43 @@ function flushUnboundCache(domains) {
 // ---------------------------------------------------------------------------
 
 let resolvConfBakExists = false;
+// Set just before the first firewall rule is appended (Step 7). From then on
+// a failed run keeps the lockdown; see planExitCleanup.
+let lockdownStarted = false;
 
 process.on("exit", (code) => {
-    // Undo the DNS lockdown if setup failed. Otherwise later steps (artifact
-    // upload, runner status reports) cannot resolve any name, and the job
-    // hangs until its timeout instead of failing at this step.
-    if (code !== 0 && addedFirewallRules.length > 0) {
+    const plan = planExitCleanup(code, {
+        resolvConfBackedUp: resolvConfBakExists,
+        lockdownStarted,
+    });
+    if (plan === "keep-lockdown") {
+        // Fail closed. Restoring the upstream resolv.conf here used to hang
+        // the job: the REJECT rules stayed, so no name resolved at all.
+        // Removing the rules instead would lift the lockdown for the rest of
+        // the job. Keep both, and let Unbound keep serving the allowlist.
         console.error(
-            `ERROR: Script failed (exit ${code}), removing the ${addedFirewallRules.length} firewall rules it added...`,
+            `ERROR: Script failed (exit ${code}). The DNS lockdown stays in place: the firewall rules are kept and /etc/resolv.conf still points at Unbound (127.0.0.1).`,
         );
-        for (const cmd of buildRuleRemovalCommands(addedFirewallRules)) {
+        // Same immutable flags as a successful run (Step 11).
+        for (const f of LOCKED_FILES) {
             try {
-                execSync(cmd, {stdio: "pipe"});
+                execSync(`chattr +i ${f}`, {stdio: "pipe"});
             } catch (_) {
-                console.error(`  WARN: could not run: ${cmd}`);
+                /* best-effort, as in Step 11 */
             }
         }
-    }
-    if (code !== 0 && resolvConfBakExists) {
+        if (unboundAnswers()) {
+            console.error(
+                "Unbound is answering, so allowlisted hosts (GitHub included) still resolve and later steps can finish.",
+            );
+        } else {
+            console.error(
+                "WARNING: Unbound is not answering. No name resolves for the rest of this job, so later steps (artifact upload, runner status reports) may stall until the job times out.",
+            );
+        }
+    } else if (plan === "restore") {
         console.error(
-            `ERROR: Script failed (exit ${code}), restoring original /etc/resolv.conf...`,
+            `ERROR: Script failed (exit ${code}) before the DNS lockdown started, restoring original /etc/resolv.conf...`,
         );
         try {
             execSync("chattr -i /etc/resolv.conf", {stdio: "pipe"});
@@ -659,8 +677,6 @@ async function main() {
     } catch (_) {
         /* no systemd in some envs */
     }
-    // The control socket (see buildUnboundConf) lives in /run.
-    fs.mkdirSync(path.dirname(UNBOUND_CONTROL_SOCKET), {recursive: true});
     run(`unbound -c ${UNBOUND_CONF_PATH}`);
 
     console.log("Verifying Unbound is responding to queries...");
@@ -708,25 +724,25 @@ async function main() {
         );
     }
     fs.writeFileSync("/etc/resolv.conf", "nameserver 127.0.0.1\n");
-    // resolv.conf.bak is kept until process exit; the exit handler restores it on error.
+    // resolv.conf.bak is kept until process exit. The exit handler restores
+    // it only if setup fails before the lockdown below starts.
 
     // --- Step 7: Configure iptables for IPv4 DNS ---
     console.log("Configuring iptables rules...");
+    lockdownStarted = true;
     // Allow the 'unbound' user to make outbound DNS queries
-    addFirewallRule(
-        "iptables",
-        "-p udp -m owner --uid-owner unbound -d 0/0 --dport 53 -j ACCEPT",
+    run(
+        "iptables -A OUTPUT -p udp -m owner --uid-owner unbound -d 0/0 --dport 53 -j ACCEPT",
     );
-    addFirewallRule(
-        "iptables",
-        "-p tcp -m owner --uid-owner unbound -d 0/0 --dport 53 -j ACCEPT",
+    run(
+        "iptables -A OUTPUT -p tcp -m owner --uid-owner unbound -d 0/0 --dport 53 -j ACCEPT",
     );
     // Allow DNS queries on the loopback interface (system -> unbound)
-    addFirewallRule("iptables", "-p udp -d 127.0.0.1 --dport 53 -j ACCEPT");
-    addFirewallRule("iptables", "-p tcp -d 127.0.0.1 --dport 53 -j ACCEPT");
+    run("iptables -A OUTPUT -p udp -d 127.0.0.1 --dport 53 -j ACCEPT");
+    run("iptables -A OUTPUT -p tcp -d 127.0.0.1 --dport 53 -j ACCEPT");
     // Block all other outbound DNS traffic
-    addFirewallRule("iptables", "-p udp --dport 53 -j REJECT");
-    addFirewallRule("iptables", "-p tcp --dport 53 -j REJECT");
+    run("iptables -A OUTPUT -p udp --dport 53 -j REJECT");
+    run("iptables -A OUTPUT -p tcp --dport 53 -j REJECT");
     console.log("iptables configuration complete.");
     try {
         console.log("iptables OUTPUT chain:");
@@ -747,22 +763,20 @@ async function main() {
     if (hasIpv6) {
         console.log("Configuring ip6tables rules...");
         // Allow the 'unbound' user to make outbound DNS queries over IPv6
-        addFirewallRule(
-            "ip6tables",
-            "-p udp -m owner --uid-owner unbound -d ::/0 --dport 53 -j ACCEPT",
+        run(
+            "ip6tables -A OUTPUT -p udp -m owner --uid-owner unbound -d ::/0 --dport 53 -j ACCEPT",
         );
-        addFirewallRule(
-            "ip6tables",
-            "-p tcp -m owner --uid-owner unbound -d ::/0 --dport 53 -j ACCEPT",
+        run(
+            "ip6tables -A OUTPUT -p tcp -m owner --uid-owner unbound -d ::/0 --dport 53 -j ACCEPT",
         );
         // Allow DNS queries to localhost over IPv6
-        addFirewallRule("ip6tables", "-p udp -d ::1 --dport 53 -j ACCEPT");
-        addFirewallRule("ip6tables", "-p tcp -d ::1 --dport 53 -j ACCEPT");
+        run("ip6tables -A OUTPUT -p udp -d ::1 --dport 53 -j ACCEPT");
+        run("ip6tables -A OUTPUT -p tcp -d ::1 --dport 53 -j ACCEPT");
         // Block all other outbound IPv6 DNS traffic.
         // Use DROP instead of REJECT: the ip6t_REJECT kernel module is not
         // available in all environments (e.g. some Cloud Run containers).
-        addFirewallRule("ip6tables", "-p udp --dport 53 -j DROP");
-        addFirewallRule("ip6tables", "-p tcp --dport 53 -j DROP");
+        run("ip6tables -A OUTPUT -p udp --dport 53 -j DROP");
+        run("ip6tables -A OUTPUT -p tcp --dport 53 -j DROP");
         console.log("ip6tables configuration complete.");
     } else {
         console.log("WARN: IPv6 not available, skipping ip6tables rules.");
@@ -770,9 +784,9 @@ async function main() {
 
     // --- Step 9: Block DNS-over-TLS (port 853) ---
     console.log("Blocking DNS-over-TLS...");
-    addFirewallRule("iptables", "-p tcp --dport 853 -j REJECT");
+    run("iptables -A OUTPUT -p tcp --dport 853 -j REJECT");
     if (hasIpv6) {
-        addFirewallRule("ip6tables", "-p tcp --dport 853 -j DROP");
+        run("ip6tables -A OUTPUT -p tcp --dport 853 -j DROP");
     }
 
     // --- Step 10: Block DNS-over-HTTPS providers ---
@@ -792,8 +806,9 @@ async function main() {
     // --- Step 10b: Verify Unbound is still alive after iptables lockdown ---
     // If Unbound died during lockdown, DNS is now completely broken (resolv.conf
     // points to 127.0.0.1 but nothing is listening there, and iptables blocks
-    // all external DNS). Fail fast here rather than leaving the runner in a
-    // broken state that produces confusing downstream errors.
+    // all external DNS). Fail the step here so the cause is clear. The exit
+    // handler keeps the lockdown, so later steps may stall (see
+    // planExitCleanup).
     console.log("Verifying Unbound is still alive after iptables lockdown...");
     try {
         const pid = runQuiet("pgrep -n unbound");
@@ -807,11 +822,7 @@ async function main() {
 
     // --- Step 11: Lock down configuration files (best-effort) ---
     console.log("Locking down configuration files...");
-    for (const f of [
-        UNBOUND_CONF_PATH,
-        "/etc/unbound/allowlist.conf",
-        "/etc/resolv.conf",
-    ]) {
+    for (const f of LOCKED_FILES) {
         try {
             run(`chattr +i ${f}`);
         } catch (_) {
@@ -829,10 +840,7 @@ async function main() {
     const {failed, recovered} = await verifyDomains(verifyNames, {
         lookup: async (name) =>
             !!(await digAsync([name, "A", "+short", "+timeout=5", "+retry=1"])),
-        beforeRetry: (names) => {
-            console.log(`  Retrying: ${names.join(" ")}`);
-            flushUnboundCache(names);
-        },
+        beforeRetry: (names) => console.log(`  Retrying: ${names.join(" ")}`),
     });
     const failedSet = new Set(failed);
     const recoveredSet = new Set(recovered);
@@ -879,7 +887,9 @@ module.exports = {
     stripWildcard,
     mapWithConcurrency,
     verifyDomains,
-    buildRuleRemovalCommands,
+    planExitCleanup,
+    UNBOUND_MAX_NEGATIVE_TTL_S,
+    VERIFY_RETRY_DELAY_MS,
 };
 
 // Only run main when executed directly (not when require()'d by tests).
