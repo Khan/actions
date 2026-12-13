@@ -26,20 +26,38 @@
  *                            when callers construct the list with conditional expressions).
  *   --extra-domains=<list>   Space-separated list of additional domains to allow.
  *
+ * Environment (set by main.js from the action inputs):
+ *   CONF_FILES, EXTRA_DOMAINS  As above.
+ *   FALLBACK_DNS               Space-separated resolver IPs that Unbound uses
+ *                              beside the system upstream. Empty means the
+ *                              default (Cloudflare); "none" turns it off.
+ *
  * github.conf (bundled alongside this script) is always loaded automatically.
  */
 
 /* eslint-disable no-console */
-const {execFile, execSync} = require("node:child_process");
+const {execFile, execFileSync, execSync} = require("node:child_process");
 const fs = require("node:fs");
+const net = require("node:net");
 const path = require("node:path");
 
 // Max parallel dig lookups. Enough to hide per-query latency; low enough
 // not to flood the upstream resolver.
 const DNS_CONCURRENCY = 16;
 
-// Cloudflare DNS IPs used both as unbound forward fallbacks and for DoH blocking.
+// Cloudflare DNS IPs used both as the default unbound forward fallbacks (see
+// the `fallback-dns` input) and for DoH blocking.
 const CLOUDFLARE_DNS_IPS = ["1.1.1.1", "1.0.0.1"];
+
+// Final DNS check: try each domain up to this many times. Before retry N,
+// wait VERIFY_RETRY_DELAY_MS * N (2 s, then 4 s).
+const VERIFY_ATTEMPTS = 3;
+const VERIFY_RETRY_DELAY_MS = 2000;
+
+// Local control socket for unbound-control. A unix socket needs no TLS keys,
+// so we can flush a cached negative answer before we retry a lookup.
+const UNBOUND_CONF_PATH = "/etc/unbound/unbound.conf";
+const UNBOUND_CONTROL_SOCKET = "/run/secure-network-unbound.ctl";
 
 // DoH provider IPs to block via iptables.
 const DOH_PROVIDER_IPV4 = {
@@ -207,13 +225,38 @@ function buildAllowlistLines(searchDomains, extraDomains, githubDomainLines) {
 }
 
 /**
+ * Parse the FALLBACK_DNS value (the `fallback-dns` input).
+ * Empty means the default (Cloudflare). "none" means no fallback.
+ * Throws on a value that is not an IP address.
+ * @param {string | undefined} value
+ * @returns {string[]}
+ */
+function parseFallbackDns(value) {
+    const trimmed = (value ?? "").trim();
+    if (trimmed === "") {
+        return [...CLOUDFLARE_DNS_IPS];
+    }
+    if (trimmed.toLowerCase() === "none") {
+        return [];
+    }
+    const ips = trimmed.split(/[\s,]+/).filter(Boolean);
+    for (const ip of ips) {
+        if (!net.isIP(ip)) {
+            throw new Error(`Invalid fallback-dns IP address: ${ip}`);
+        }
+    }
+    return ips;
+}
+
+/**
  * Return a complete unbound.conf string for the given upstream IPs.
- * Cloudflare (CLOUDFLARE_DNS_IPS) is always appended as a fallback.
+ * The fallback IPs (default: Cloudflare) come after the upstream IPs.
  * @param {string[]} upstreamIps
+ * @param {string[]} [fallbackIps]
  * @returns {string}
  */
-function buildUnboundConf(upstreamIps) {
-    const forwardAddrs = [...upstreamIps, ...CLOUDFLARE_DNS_IPS]
+function buildUnboundConf(upstreamIps, fallbackIps = CLOUDFLARE_DNS_IPS) {
+    const forwardAddrs = [...new Set([...upstreamIps, ...fallbackIps])]
         .map((ip) => `    forward-addr: ${ip}`)
         .join("\n");
 
@@ -232,6 +275,11 @@ function buildUnboundConf(upstreamIps) {
     verbosity: 3
     log-queries: yes
     include: "/etc/unbound/allowlist.conf"
+
+remote-control:
+    control-enable: yes
+    control-interface: ${UNBOUND_CONTROL_SOCKET}
+    control-use-cert: no
 
 forward-zone:
     name: "."
@@ -286,6 +334,68 @@ async function mapWithConcurrency(items, limit, fn) {
     return results;
 }
 
+/**
+ * Look up each domain. Retry the ones that fail, up to `attempts` lookups in
+ * all. Before retry N, wait `delayMs * N`, then call `beforeRetry` with the
+ * failed domains (to flush cached negative answers).
+ * @param {string[]} domains
+ * @param {object} opts
+ * @param {(domain: string) => Promise<boolean>} opts.lookup
+ * @param {(domains: string[]) => void | Promise<void>} [opts.beforeRetry]
+ * @param {number} [opts.attempts]
+ * @param {number} [opts.delayMs]
+ * @param {number} [opts.concurrency]
+ * @param {(ms: number) => Promise<void>} [opts.sleep]
+ * @returns {Promise<{failed: string[], recovered: string[]}>}
+ */
+async function verifyDomains(
+    domains,
+    {
+        lookup,
+        beforeRetry = () => {},
+        attempts = VERIFY_ATTEMPTS,
+        delayMs = VERIFY_RETRY_DELAY_MS,
+        concurrency = DNS_CONCURRENCY,
+        sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    },
+) {
+    let pending = [...new Set(domains)];
+    const firstFailures = new Set();
+    for (
+        let attempt = 1;
+        attempt <= attempts && pending.length > 0;
+        attempt++
+    ) {
+        if (attempt > 1) {
+            await sleep(delayMs * (attempt - 1));
+            await beforeRetry(pending);
+        }
+        const ok = await mapWithConcurrency(pending, concurrency, lookup);
+        pending = pending.filter((_, i) => !ok[i]);
+        if (attempt === 1) {
+            pending.forEach((d) => firstFailures.add(d));
+        }
+    }
+    const failed = new Set(pending);
+    return {
+        failed: pending,
+        recovered: [...firstFailures].filter((d) => !failed.has(d)),
+    };
+}
+
+/**
+ * Return the commands that delete the given firewall rules, newest first.
+ * Each command deletes one rule that this script appended, so rules that
+ * were there before the script ran stay as they were.
+ * @param {{table: string, spec: string}[]} rules
+ * @returns {string[]}
+ */
+function buildRuleRemovalCommands(rules) {
+    return [...rules]
+        .reverse()
+        .map(({table, spec}) => `${table} -D OUTPUT ${spec}`);
+}
+
 // ---------------------------------------------------------------------------
 // I/O helpers (not unit-tested)
 // ---------------------------------------------------------------------------
@@ -311,9 +421,45 @@ function digAsync(args) {
     });
 }
 
+// Every OUTPUT rule this script appends, so the exit handler can delete
+// them if setup fails.
+const addedFirewallRules = [];
+
+/**
+ * Append a rule to the OUTPUT chain and remember it.
+ * @param {"iptables" | "ip6tables"} table
+ * @param {string} spec
+ */
+function addFirewallRule(table, spec) {
+    run(`${table} -A OUTPUT ${spec}`);
+    addedFirewallRules.push({table, spec});
+}
+
 function blockDoH(table, action, ips) {
     for (const ip of ips) {
-        run(`${table} -A OUTPUT -d ${ip} -p tcp --dport 443 -j ${action}`);
+        addFirewallRule(table, `-d ${ip} -p tcp --dport 443 -j ${action}`);
+    }
+}
+
+/**
+ * Flush cached answers for the given domains from Unbound, so a retry asks
+ * the upstream again instead of reading a cached NXDOMAIN. Best-effort.
+ * @param {string[]} domains
+ */
+function flushUnboundCache(domains) {
+    const control = (args) =>
+        execFileSync("unbound-control", ["-c", UNBOUND_CONF_PATH, ...args], {
+            stdio: "pipe",
+        });
+    try {
+        control(["flush_negative"]);
+        for (const domain of domains) {
+            control(["flush", domain]);
+        }
+    } catch (err) {
+        console.log(
+            `  WARN: unbound-control flush failed (${err.message.trim()}); retrying anyway.`,
+        );
     }
 }
 
@@ -324,6 +470,21 @@ function blockDoH(table, action, ips) {
 let resolvConfBakExists = false;
 
 process.on("exit", (code) => {
+    // Undo the DNS lockdown if setup failed. Otherwise later steps (artifact
+    // upload, runner status reports) cannot resolve any name, and the job
+    // hangs until its timeout instead of failing at this step.
+    if (code !== 0 && addedFirewallRules.length > 0) {
+        console.error(
+            `ERROR: Script failed (exit ${code}), removing the ${addedFirewallRules.length} firewall rules it added...`,
+        );
+        for (const cmd of buildRuleRemovalCommands(addedFirewallRules)) {
+            try {
+                execSync(cmd, {stdio: "pipe"});
+            } catch (_) {
+                console.error(`  WARN: could not run: ${cmd}`);
+            }
+        }
+    }
     if (code !== 0 && resolvConfBakExists) {
         console.error(
             `ERROR: Script failed (exit ${code}), restoring original /etc/resolv.conf...`,
@@ -363,6 +524,13 @@ async function main() {
         .split(/\s+/)
         .map((s) => s.trim())
         .filter(Boolean);
+    let fallbackDns;
+    try {
+        fallbackDns = parseFallbackDns(process.env.FALLBACK_DNS);
+    } catch (err) {
+        console.error(`ERROR: ${err.message}`);
+        process.exit(1);
+    }
 
     // --- Step 0: Install dependencies ---
     console.log(
@@ -435,6 +603,11 @@ async function main() {
         process.exit(1);
     }
     console.log(`Found upstream DNS servers: ${upstreamDns.join(" ")}`);
+    console.log(
+        fallbackDns.length > 0
+            ? `Fallback DNS servers: ${fallbackDns.join(" ")}`
+            : "Fallback DNS servers: none",
+    );
     if (searchDomains.length > 0) {
         console.log(`Found search domain: ${searchDomains.join(" ")}`);
     }
@@ -455,8 +628,8 @@ async function main() {
     // --- Step 4: Configure Unbound ---
     console.log("Configuring Unbound to forward allowed traffic...");
     fs.writeFileSync(
-        "/etc/unbound/unbound.conf",
-        buildUnboundConf(upstreamDns),
+        UNBOUND_CONF_PATH,
+        buildUnboundConf(upstreamDns, fallbackDns),
     );
 
     // --- Step 5: Create the allowlist ---
@@ -472,7 +645,7 @@ async function main() {
 
     // --- Step 6: Validate config, redirect DNS, start Unbound ---
     console.log("Validating Unbound config syntax...");
-    run("unbound-checkconf /etc/unbound/unbound.conf");
+    run(`unbound-checkconf ${UNBOUND_CONF_PATH}`);
 
     console.log("Saving original DNS configuration...");
     fs.copyFileSync("/etc/resolv.conf", "/etc/resolv.conf.bak");
@@ -486,7 +659,9 @@ async function main() {
     } catch (_) {
         /* no systemd in some envs */
     }
-    run("unbound -c /etc/unbound/unbound.conf");
+    // The control socket (see buildUnboundConf) lives in /run.
+    fs.mkdirSync(path.dirname(UNBOUND_CONTROL_SOCKET), {recursive: true});
+    run(`unbound -c ${UNBOUND_CONF_PATH}`);
 
     console.log("Verifying Unbound is responding to queries...");
     let unboundReady = false;
@@ -538,18 +713,20 @@ async function main() {
     // --- Step 7: Configure iptables for IPv4 DNS ---
     console.log("Configuring iptables rules...");
     // Allow the 'unbound' user to make outbound DNS queries
-    run(
-        "iptables -A OUTPUT -p udp -m owner --uid-owner unbound -d 0/0 --dport 53 -j ACCEPT",
+    addFirewallRule(
+        "iptables",
+        "-p udp -m owner --uid-owner unbound -d 0/0 --dport 53 -j ACCEPT",
     );
-    run(
-        "iptables -A OUTPUT -p tcp -m owner --uid-owner unbound -d 0/0 --dport 53 -j ACCEPT",
+    addFirewallRule(
+        "iptables",
+        "-p tcp -m owner --uid-owner unbound -d 0/0 --dport 53 -j ACCEPT",
     );
     // Allow DNS queries on the loopback interface (system -> unbound)
-    run("iptables -A OUTPUT -p udp -d 127.0.0.1 --dport 53 -j ACCEPT");
-    run("iptables -A OUTPUT -p tcp -d 127.0.0.1 --dport 53 -j ACCEPT");
+    addFirewallRule("iptables", "-p udp -d 127.0.0.1 --dport 53 -j ACCEPT");
+    addFirewallRule("iptables", "-p tcp -d 127.0.0.1 --dport 53 -j ACCEPT");
     // Block all other outbound DNS traffic
-    run("iptables -A OUTPUT -p udp --dport 53 -j REJECT");
-    run("iptables -A OUTPUT -p tcp --dport 53 -j REJECT");
+    addFirewallRule("iptables", "-p udp --dport 53 -j REJECT");
+    addFirewallRule("iptables", "-p tcp --dport 53 -j REJECT");
     console.log("iptables configuration complete.");
     try {
         console.log("iptables OUTPUT chain:");
@@ -570,20 +747,22 @@ async function main() {
     if (hasIpv6) {
         console.log("Configuring ip6tables rules...");
         // Allow the 'unbound' user to make outbound DNS queries over IPv6
-        run(
-            "ip6tables -A OUTPUT -p udp -m owner --uid-owner unbound -d ::/0 --dport 53 -j ACCEPT",
+        addFirewallRule(
+            "ip6tables",
+            "-p udp -m owner --uid-owner unbound -d ::/0 --dport 53 -j ACCEPT",
         );
-        run(
-            "ip6tables -A OUTPUT -p tcp -m owner --uid-owner unbound -d ::/0 --dport 53 -j ACCEPT",
+        addFirewallRule(
+            "ip6tables",
+            "-p tcp -m owner --uid-owner unbound -d ::/0 --dport 53 -j ACCEPT",
         );
         // Allow DNS queries to localhost over IPv6
-        run("ip6tables -A OUTPUT -p udp -d ::1 --dport 53 -j ACCEPT");
-        run("ip6tables -A OUTPUT -p tcp -d ::1 --dport 53 -j ACCEPT");
+        addFirewallRule("ip6tables", "-p udp -d ::1 --dport 53 -j ACCEPT");
+        addFirewallRule("ip6tables", "-p tcp -d ::1 --dport 53 -j ACCEPT");
         // Block all other outbound IPv6 DNS traffic.
         // Use DROP instead of REJECT: the ip6t_REJECT kernel module is not
         // available in all environments (e.g. some Cloud Run containers).
-        run("ip6tables -A OUTPUT -p udp --dport 53 -j DROP");
-        run("ip6tables -A OUTPUT -p tcp --dport 53 -j DROP");
+        addFirewallRule("ip6tables", "-p udp --dport 53 -j DROP");
+        addFirewallRule("ip6tables", "-p tcp --dport 53 -j DROP");
         console.log("ip6tables configuration complete.");
     } else {
         console.log("WARN: IPv6 not available, skipping ip6tables rules.");
@@ -591,9 +770,9 @@ async function main() {
 
     // --- Step 9: Block DNS-over-TLS (port 853) ---
     console.log("Blocking DNS-over-TLS...");
-    run("iptables -A OUTPUT -p tcp --dport 853 -j REJECT");
+    addFirewallRule("iptables", "-p tcp --dport 853 -j REJECT");
     if (hasIpv6) {
-        run("ip6tables -A OUTPUT -p tcp --dport 853 -j DROP");
+        addFirewallRule("ip6tables", "-p tcp --dport 853 -j DROP");
     }
 
     // --- Step 10: Block DNS-over-HTTPS providers ---
@@ -629,7 +808,7 @@ async function main() {
     // --- Step 11: Lock down configuration files (best-effort) ---
     console.log("Locking down configuration files...");
     for (const f of [
-        "/etc/unbound/unbound.conf",
+        UNBOUND_CONF_PATH,
         "/etc/unbound/allowlist.conf",
         "/etc/resolv.conf",
     ]) {
@@ -646,30 +825,29 @@ async function main() {
     console.log(
         "Final DNS verification (system resolver → Unbound → upstream)...",
     );
-    const verifyResults = await mapWithConcurrency(
-        allDomains,
-        DNS_CONCURRENCY,
-        (domain) =>
-            digAsync([
-                stripWildcard(domain),
-                "A",
-                "+short",
-                "+timeout=5",
-                "+retry=1",
-            ]),
-    );
-    let verifyFailed = false;
-    allDomains.forEach((domain, i) => {
-        if (verifyResults[i]) {
-            console.log(`  ✓ ${domain}`);
-        } else {
-            console.log(
-                `  ✗ ${domain} (FAILED — DNS broken for this domain after lockdown)`,
-            );
-            verifyFailed = true;
-        }
+    const verifyNames = allDomains.map(stripWildcard);
+    const {failed, recovered} = await verifyDomains(verifyNames, {
+        lookup: async (name) =>
+            !!(await digAsync([name, "A", "+short", "+timeout=5", "+retry=1"])),
+        beforeRetry: (names) => {
+            console.log(`  Retrying: ${names.join(" ")}`);
+            flushUnboundCache(names);
+        },
     });
-    if (verifyFailed) {
+    const failedSet = new Set(failed);
+    const recoveredSet = new Set(recovered);
+    for (const name of new Set(verifyNames)) {
+        if (failedSet.has(name)) {
+            console.log(
+                `  ✗ ${name} (FAILED after ${VERIFY_ATTEMPTS} attempts — DNS broken for this domain after lockdown)`,
+            );
+        } else if (recoveredSet.has(name)) {
+            console.log(`  ✓ ${name} (after retry)`);
+        } else {
+            console.log(`  ✓ ${name}`);
+        }
+    }
+    if (failed.length > 0) {
         console.error(
             "ERROR: Post-lockdown DNS verification failed. Unbound log:",
         );
@@ -696,9 +874,12 @@ module.exports = {
     parseGithubActionsDomains,
     buildAllowlistLines,
     buildUnboundConf,
+    parseFallbackDns,
     loadAllowlistFile,
     stripWildcard,
     mapWithConcurrency,
+    verifyDomains,
+    buildRuleRemovalCommands,
 };
 
 // Only run main when executed directly (not when require()'d by tests).

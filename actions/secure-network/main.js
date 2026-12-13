@@ -14,6 +14,8 @@ const path = require("node:path");
 // GitHub Actions sets input names with hyphens as INPUT_CONF-FILES etc.
 const confFiles = process.env["INPUT_CONF-FILES"] || "";
 const extraDomains = process.env["INPUT_EXTRA-DOMAINS"] || "";
+// Empty means the default fallback; secure-network.js parses the value.
+const fallbackDns = process.env["INPUT_FALLBACK-DNS"] || "";
 
 // No shell, so input values cannot inject commands.
 try {
@@ -24,6 +26,7 @@ try {
             `PATH=${process.env.PATH}`,
             `CONF_FILES=${confFiles}`,
             `EXTRA_DOMAINS=${extraDomains}`,
+            `FALLBACK_DNS=${fallbackDns}`,
             "node",
             path.join(__dirname, "secure-network.js"),
         ],

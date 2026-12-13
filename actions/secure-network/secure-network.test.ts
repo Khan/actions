@@ -15,9 +15,12 @@ const {
     parseGithubActionsDomains,
     buildAllowlistLines,
     buildUnboundConf,
+    parseFallbackDns,
     loadAllowlistFile,
     stripWildcard,
     mapWithConcurrency,
+    verifyDomains,
+    buildRuleRemovalCommands,
 } = require("./secure-network.js");
 
 // ---------------------------------------------------------------------------
@@ -544,6 +547,107 @@ describe("buildUnboundConf", () => {
         expect(result).toContain("forward-addr: 10.0.0.1");
         expect(result).toContain("forward-addr: 10.0.0.2");
     });
+
+    it("should use the given fallback IPs instead of Cloudflare", () => {
+        // Arrange
+        const upstreamIps = ["169.254.20.10"];
+
+        // Act
+        const result = buildUnboundConf(upstreamIps, ["9.9.9.9"]);
+
+        // Assert
+        expect(result).toContain("forward-addr: 9.9.9.9");
+        expect(result).not.toContain("forward-addr: 1.1.1.1");
+    });
+
+    it("should forward only to the upstream when there are no fallback IPs", () => {
+        // Arrange
+        const upstreamIps = ["169.254.20.10"];
+
+        // Act
+        const result = buildUnboundConf(upstreamIps, []);
+
+        // Assert
+        expect(result.match(/forward-addr:/g)).toEqual(["forward-addr:"]);
+    });
+
+    it("should not list an IP twice when the upstream is also a fallback", () => {
+        // Arrange
+        const upstreamIps = ["1.1.1.1"];
+
+        // Act
+        const result = buildUnboundConf(upstreamIps);
+
+        // Assert
+        expect(result.match(/forward-addr: 1\.1\.1\.1$/gm)).toHaveLength(1);
+    });
+
+    it("should enable unbound-control on a local socket without TLS", () => {
+        // Arrange
+        const upstreamIps = ["10.0.0.1"];
+
+        // Act
+        const result = buildUnboundConf(upstreamIps);
+
+        // Assert
+        expect(result).toContain("control-enable: yes");
+        expect(result).toMatch(/control-interface: \/run\/\S+\.ctl/);
+        expect(result).toContain("control-use-cert: no");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// parseFallbackDns
+// ---------------------------------------------------------------------------
+
+describe("parseFallbackDns", () => {
+    it.each([undefined, "", "   "])(
+        "should default to Cloudflare for %j",
+        (value) => {
+            // Arrange
+
+            // Act
+            const result = parseFallbackDns(value);
+
+            // Assert
+            expect(result).toEqual(["1.1.1.1", "1.0.0.1"]);
+        },
+    );
+
+    it.each(["none", "NONE", " none "])(
+        "should return no fallback for %j",
+        (value) => {
+            // Arrange
+
+            // Act
+            const result = parseFallbackDns(value);
+
+            // Assert
+            expect(result).toEqual([]);
+        },
+    );
+
+    it("should parse IPv4 and IPv6 addresses", () => {
+        // Arrange
+        const value = "9.9.9.9 2620:fe::fe\n149.112.112.112";
+
+        // Act
+        const result = parseFallbackDns(value);
+
+        // Assert
+        expect(result).toEqual(["9.9.9.9", "2620:fe::fe", "149.112.112.112"]);
+    });
+
+    it("should throw on a value that is not an IP address", () => {
+        // Arrange
+        const value = "1.1.1.1 dns.example.com";
+
+        // Act
+        const underTest = () => parseFallbackDns(value);
+
+        // Assert
+        expect(underTest).toThrow("dns.example.com");
+    });
 });
 
 // ---------------------------------------------------------------------------
@@ -733,5 +837,139 @@ describe("bundled github-meta.json", () => {
 
         // Assert
         expect(result).toContain('local-zone: "github.com" transparent');
+    });
+});
+
+// ---------------------------------------------------------------------------
+// verifyDomains
+// ---------------------------------------------------------------------------
+
+describe("verifyDomains", () => {
+    const noSleep = () => Promise.resolve();
+
+    it("should look up each domain once when all succeed", async () => {
+        // Arrange
+        const lookup = vi.fn(async () => true);
+        const beforeRetry = vi.fn();
+
+        // Act
+        const result = await verifyDomains(["a.com", "b.com", "a.com"], {
+            lookup,
+            beforeRetry,
+            sleep: noSleep,
+        });
+
+        // Assert
+        expect(result).toEqual({failed: [], recovered: []});
+        expect(lookup).toHaveBeenCalledTimes(2);
+        expect(beforeRetry).not.toHaveBeenCalled();
+    });
+
+    it("should retry only the failed domains and report them as recovered", async () => {
+        // Arrange
+        const calls: Record<string, number> = {};
+        const lookup = async (d: string) => {
+            calls[d] = (calls[d] ?? 0) + 1;
+            return d !== "flaky.com" || calls[d] >= 2;
+        };
+        const beforeRetry = vi.fn();
+
+        // Act
+        const result = await verifyDomains(["ok.com", "flaky.com"], {
+            lookup,
+            beforeRetry,
+            sleep: noSleep,
+        });
+
+        // Assert
+        expect(result).toEqual({failed: [], recovered: ["flaky.com"]});
+        expect(calls).toEqual({"ok.com": 1, "flaky.com": 2});
+        expect(beforeRetry).toHaveBeenCalledWith(["flaky.com"]);
+    });
+
+    it("should fail a domain after the given number of attempts", async () => {
+        // Arrange
+        const lookup = vi.fn(async (d: string) => d !== "bad.com");
+
+        // Act
+        const result = await verifyDomains(["ok.com", "bad.com"], {
+            lookup,
+            attempts: 3,
+            sleep: noSleep,
+        });
+
+        // Assert
+        expect(result).toEqual({failed: ["bad.com"], recovered: []});
+        expect(lookup.mock.calls.filter(([d]) => d === "bad.com")).toHaveLength(
+            3,
+        );
+    });
+
+    it("should wait longer before each retry", async () => {
+        // Arrange
+        const sleep = vi.fn(() => Promise.resolve());
+
+        // Act
+        await verifyDomains(["bad.com"], {
+            lookup: async () => false,
+            attempts: 3,
+            delayMs: 100,
+            sleep,
+        });
+
+        // Assert
+        expect(sleep.mock.calls).toEqual([[100], [200]]);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// buildRuleRemovalCommands
+// ---------------------------------------------------------------------------
+
+describe("buildRuleRemovalCommands", () => {
+    it("should delete each added rule, newest first", () => {
+        // Arrange
+        const rules = [
+            {
+                table: "iptables",
+                spec: "-p udp -d 127.0.0.1 --dport 53 -j ACCEPT",
+            },
+            {table: "iptables", spec: "-p udp --dport 53 -j REJECT"},
+            {table: "ip6tables", spec: "-p udp --dport 53 -j DROP"},
+        ];
+
+        // Act
+        const result = buildRuleRemovalCommands(rules);
+
+        // Assert
+        expect(result).toEqual([
+            "ip6tables -D OUTPUT -p udp --dport 53 -j DROP",
+            "iptables -D OUTPUT -p udp --dport 53 -j REJECT",
+            "iptables -D OUTPUT -p udp -d 127.0.0.1 --dport 53 -j ACCEPT",
+        ]);
+    });
+
+    it("should return no commands when no rules were added", () => {
+        // Arrange
+
+        // Act
+        const result = buildRuleRemovalCommands([]);
+
+        // Assert
+        expect(result).toEqual([]);
+    });
+
+    it("should not change the given list", () => {
+        // Arrange
+        const rules = [
+            {table: "iptables", spec: "a"},
+            {table: "iptables", spec: "b"},
+        ];
+
+        // Act
+        buildRuleRemovalCommands(rules);
+
+        // Assert
+        expect(rules.map((r) => r.spec)).toEqual(["a", "b"]);
     });
 });
