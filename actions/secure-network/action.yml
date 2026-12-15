@@ -17,6 +17,16 @@ inputs:
         description: "Space-separated list of additional domains to allow."
         required: false
         default: ""
+    fallback-dns:
+        description: >-
+            Space-separated resolver IPs that Unbound forwards to beside the
+            upstream DNS servers in /etc/resolv.conf. Unbound can send any
+            query to any of these servers. An empty value means the default
+            (`1.1.1.1 1.0.0.1`). Set to `none` to turn the fallback off and
+            forward only to the system upstream, for example on runners whose
+            own resolver is reliable (ARC/Kubernetes node-local DNS).
+        required: false
+        default: "1.1.1.1 1.0.0.1"
 
 runs:
     using: "node24"

@@ -26,20 +26,49 @@
  *                            when callers construct the list with conditional expressions).
  *   --extra-domains=<list>   Space-separated list of additional domains to allow.
  *
+ * Environment (set by main.js from the action inputs):
+ *   CONF_FILES, EXTRA_DOMAINS  As above.
+ *   FALLBACK_DNS               Space-separated resolver IPs that Unbound uses
+ *                              beside the system upstream. Empty means the
+ *                              default (Cloudflare); "none" turns it off.
+ *
  * github.conf (bundled alongside this script) is always loaded automatically.
  */
 
 /* eslint-disable no-console */
 const {execFile, execSync} = require("node:child_process");
 const fs = require("node:fs");
+const net = require("node:net");
 const path = require("node:path");
 
 // Max parallel dig lookups. Enough to hide per-query latency; low enough
 // not to flood the upstream resolver.
 const DNS_CONCURRENCY = 16;
 
-// Cloudflare DNS IPs used both as unbound forward fallbacks and for DoH blocking.
+// Cloudflare DNS IPs used both as the default unbound forward fallbacks (see
+// the `fallback-dns` input) and for DoH blocking.
 const CLOUDFLARE_DNS_IPS = ["1.1.1.1", "1.0.0.1"];
+
+// Final DNS check: look up each domain at most this many times in total
+// (so 2 retries). Before retry N, wait VERIFY_RETRY_DELAY_MS * N (2 s, then
+// 4 s).
+const VERIFY_ATTEMPTS = 3;
+const VERIFY_RETRY_DELAY_MS = 2000;
+
+// Longest time (seconds) Unbound keeps a negative answer (NXDOMAIN/NODATA).
+// Without this, `cache-min-ttl` holds a negative answer for an hour, so a
+// retry reads the cached NXDOMAIN instead of asking the upstream again.
+// Keep it shorter than VERIFY_RETRY_DELAY_MS so every retry asks the upstream.
+const UNBOUND_MAX_NEGATIVE_TTL_S = 1;
+
+const UNBOUND_CONF_PATH = "/etc/unbound/unbound.conf";
+
+// Files made immutable once the lockdown is in place.
+const LOCKED_FILES = [
+    UNBOUND_CONF_PATH,
+    "/etc/unbound/allowlist.conf",
+    "/etc/resolv.conf",
+];
 
 // DoH provider IPs to block via iptables.
 const DOH_PROVIDER_IPV4 = {
@@ -207,13 +236,38 @@ function buildAllowlistLines(searchDomains, extraDomains, githubDomainLines) {
 }
 
 /**
+ * Parse the FALLBACK_DNS value (the `fallback-dns` input).
+ * Empty means the default (Cloudflare). "none" means no fallback.
+ * Throws on a value that is not an IP address.
+ * @param {string | undefined} value
+ * @returns {string[]}
+ */
+function parseFallbackDns(value) {
+    const trimmed = (value ?? "").trim();
+    if (trimmed === "") {
+        return [...CLOUDFLARE_DNS_IPS];
+    }
+    if (trimmed.toLowerCase() === "none") {
+        return [];
+    }
+    const ips = trimmed.split(/[\s,]+/).filter(Boolean);
+    for (const ip of ips) {
+        if (!net.isIP(ip)) {
+            throw new Error(`Invalid fallback-dns IP address: ${ip}`);
+        }
+    }
+    return ips;
+}
+
+/**
  * Return a complete unbound.conf string for the given upstream IPs.
- * Cloudflare (CLOUDFLARE_DNS_IPS) is always appended as a fallback.
+ * The fallback IPs (default: Cloudflare) come after the upstream IPs.
  * @param {string[]} upstreamIps
+ * @param {string[]} [fallbackIps]
  * @returns {string}
  */
-function buildUnboundConf(upstreamIps) {
-    const forwardAddrs = [...upstreamIps, ...CLOUDFLARE_DNS_IPS]
+function buildUnboundConf(upstreamIps, fallbackIps = CLOUDFLARE_DNS_IPS) {
+    const forwardAddrs = [...new Set([...upstreamIps, ...fallbackIps])]
         .map((ip) => `    forward-addr: ${ip}`)
         .join("\n");
 
@@ -228,6 +282,7 @@ function buildUnboundConf(upstreamIps) {
     rrset-cache-size: 8m
     prefetch: yes
     cache-min-ttl: 3600
+    cache-max-negative-ttl: ${UNBOUND_MAX_NEGATIVE_TTL_S}
     logfile: "/tmp/unbound.log"
     verbosity: 3
     log-queries: yes
@@ -286,6 +341,84 @@ async function mapWithConcurrency(items, limit, fn) {
     return results;
 }
 
+/**
+ * Look up each domain. Retry the ones that fail, up to `attempts` lookups in
+ * all. Before retry N, wait `delayMs * N`, then call `beforeRetry` with the
+ * failed domains (for logging).
+ * @param {string[]} domains
+ * @param {object} opts
+ * @param {(domain: string) => Promise<boolean>} opts.lookup
+ * @param {(domains: string[]) => void | Promise<void>} [opts.beforeRetry]
+ * @param {number} [opts.attempts]
+ * @param {number} [opts.delayMs]
+ * @param {number} [opts.concurrency]
+ * @param {(ms: number) => Promise<void>} [opts.sleep]
+ * @returns {Promise<{failed: string[], recovered: string[]}>}
+ */
+async function verifyDomains(
+    domains,
+    {
+        lookup,
+        beforeRetry = () => {},
+        attempts = VERIFY_ATTEMPTS,
+        delayMs = VERIFY_RETRY_DELAY_MS,
+        concurrency = DNS_CONCURRENCY,
+        sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    },
+) {
+    let pending = [...new Set(domains)];
+    const firstFailures = new Set();
+    for (
+        let attempt = 1;
+        attempt <= attempts && pending.length > 0;
+        attempt++
+    ) {
+        if (attempt > 1) {
+            await sleep(delayMs * (attempt - 1));
+            await beforeRetry(pending);
+        }
+        const ok = await mapWithConcurrency(pending, concurrency, lookup);
+        pending = pending.filter((_, i) => !ok[i]);
+        if (attempt === 1) {
+            pending.forEach((d) => firstFailures.add(d));
+        }
+    }
+    const failed = new Set(pending);
+    return {
+        failed: pending,
+        recovered: [...firstFailures].filter((d) => !failed.has(d)),
+    };
+}
+
+/**
+ * Decide what the exit handler does about the DNS lockdown. It fails closed:
+ * it never removes a firewall rule, and once the lockdown has started it
+ * never points /etc/resolv.conf back at the upstream.
+ *
+ * - "none": the run succeeded, or failed before /etc/resolv.conf was backed
+ *   up (nothing to undo).
+ * - "restore": the run failed before the first firewall rule was added.
+ *   Nothing is locked down yet, so restoring the original /etc/resolv.conf
+ *   opens nothing.
+ * - "keep-lockdown": the run failed after the lockdown started. Keep the
+ *   firewall rules and keep /etc/resolv.conf pointed at Unbound (127.0.0.1).
+ *   If Unbound is answering, allowlisted hosts (GitHub included) still
+ *   resolve, so later steps can finish and the job ends promptly.
+ *
+ * @param {number} code  Process exit code.
+ * @param {{resolvConfBackedUp: boolean, lockdownStarted: boolean}} state
+ * @returns {"none" | "restore" | "keep-lockdown"}
+ */
+function planExitCleanup(code, {resolvConfBackedUp, lockdownStarted}) {
+    if (code === 0) {
+        return "none";
+    }
+    if (lockdownStarted) {
+        return "keep-lockdown";
+    }
+    return resolvConfBackedUp ? "restore" : "none";
+}
+
 // ---------------------------------------------------------------------------
 // I/O helpers (not unit-tested)
 // ---------------------------------------------------------------------------
@@ -317,16 +450,62 @@ function blockDoH(table, action, ips) {
     }
 }
 
+/**
+ * Returns true if Unbound on 127.0.0.1 answers a lookup for github.com.
+ * @returns {boolean}
+ */
+function unboundAnswers() {
+    try {
+        return !!runQuiet(
+            "dig @127.0.0.1 github.com A +short +timeout=2 +retry=0",
+        );
+    } catch (_) {
+        return false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main orchestration
 // ---------------------------------------------------------------------------
 
 let resolvConfBakExists = false;
+// Set just before the first firewall rule is appended (Step 7). From then on
+// a failed run keeps the lockdown; see planExitCleanup.
+let lockdownStarted = false;
 
 process.on("exit", (code) => {
-    if (code !== 0 && resolvConfBakExists) {
+    const plan = planExitCleanup(code, {
+        resolvConfBackedUp: resolvConfBakExists,
+        lockdownStarted,
+    });
+    if (plan === "keep-lockdown") {
+        // Fail closed. Restoring the upstream resolv.conf here used to hang
+        // the job: the REJECT rules stayed, so no name resolved at all.
+        // Removing the rules instead would lift the lockdown for the rest of
+        // the job. Keep both, and let Unbound keep serving the allowlist.
         console.error(
-            `ERROR: Script failed (exit ${code}), restoring original /etc/resolv.conf...`,
+            `ERROR: Script failed (exit ${code}). The DNS lockdown stays in place: the firewall rules are kept and /etc/resolv.conf still points at Unbound (127.0.0.1).`,
+        );
+        // Same immutable flags as a successful run (Step 11).
+        for (const f of LOCKED_FILES) {
+            try {
+                execSync(`chattr +i ${f}`, {stdio: "pipe"});
+            } catch (_) {
+                /* best-effort, as in Step 11 */
+            }
+        }
+        if (unboundAnswers()) {
+            console.error(
+                "Unbound is answering, so allowlisted hosts (GitHub included) still resolve and later steps can finish.",
+            );
+        } else {
+            console.error(
+                "WARNING: Unbound is not answering. No name resolves for the rest of this job, so later steps (artifact upload, runner status reports) may stall until the job times out.",
+            );
+        }
+    } else if (plan === "restore") {
+        console.error(
+            `ERROR: Script failed (exit ${code}) before the DNS lockdown started, restoring original /etc/resolv.conf...`,
         );
         try {
             execSync("chattr -i /etc/resolv.conf", {stdio: "pipe"});
@@ -363,6 +542,13 @@ async function main() {
         .split(/\s+/)
         .map((s) => s.trim())
         .filter(Boolean);
+    let fallbackDns;
+    try {
+        fallbackDns = parseFallbackDns(process.env.FALLBACK_DNS);
+    } catch (err) {
+        console.error(`ERROR: ${err.message}`);
+        process.exit(1);
+    }
 
     // --- Step 0: Install dependencies ---
     console.log(
@@ -435,6 +621,11 @@ async function main() {
         process.exit(1);
     }
     console.log(`Found upstream DNS servers: ${upstreamDns.join(" ")}`);
+    console.log(
+        fallbackDns.length > 0
+            ? `Fallback DNS servers: ${fallbackDns.join(" ")}`
+            : "Fallback DNS servers: none",
+    );
     if (searchDomains.length > 0) {
         console.log(`Found search domain: ${searchDomains.join(" ")}`);
     }
@@ -455,8 +646,8 @@ async function main() {
     // --- Step 4: Configure Unbound ---
     console.log("Configuring Unbound to forward allowed traffic...");
     fs.writeFileSync(
-        "/etc/unbound/unbound.conf",
-        buildUnboundConf(upstreamDns),
+        UNBOUND_CONF_PATH,
+        buildUnboundConf(upstreamDns, fallbackDns),
     );
 
     // --- Step 5: Create the allowlist ---
@@ -472,7 +663,7 @@ async function main() {
 
     // --- Step 6: Validate config, redirect DNS, start Unbound ---
     console.log("Validating Unbound config syntax...");
-    run("unbound-checkconf /etc/unbound/unbound.conf");
+    run(`unbound-checkconf ${UNBOUND_CONF_PATH}`);
 
     console.log("Saving original DNS configuration...");
     fs.copyFileSync("/etc/resolv.conf", "/etc/resolv.conf.bak");
@@ -486,21 +677,14 @@ async function main() {
     } catch (_) {
         /* no systemd in some envs */
     }
-    run("unbound -c /etc/unbound/unbound.conf");
+    run(`unbound -c ${UNBOUND_CONF_PATH}`);
 
     console.log("Verifying Unbound is responding to queries...");
     let unboundReady = false;
     for (let i = 0; i < 5; i++) {
-        try {
-            const result = runQuiet(
-                "dig @127.0.0.1 github.com A +short +timeout=2 +retry=0",
-            );
-            if (result) {
-                unboundReady = true;
-                break;
-            }
-        } catch (_) {
-            /* not ready yet */
+        if (unboundAnswers()) {
+            unboundReady = true;
+            break;
         }
         await new Promise((r) => setTimeout(r, 1000));
     }
@@ -533,10 +717,12 @@ async function main() {
         );
     }
     fs.writeFileSync("/etc/resolv.conf", "nameserver 127.0.0.1\n");
-    // resolv.conf.bak is kept until process exit; the exit handler restores it on error.
+    // resolv.conf.bak is kept until process exit. The exit handler restores
+    // it only if setup fails before the lockdown below starts.
 
     // --- Step 7: Configure iptables for IPv4 DNS ---
     console.log("Configuring iptables rules...");
+    lockdownStarted = true;
     // Allow the 'unbound' user to make outbound DNS queries
     run(
         "iptables -A OUTPUT -p udp -m owner --uid-owner unbound -d 0/0 --dport 53 -j ACCEPT",
@@ -613,8 +799,9 @@ async function main() {
     // --- Step 10b: Verify Unbound is still alive after iptables lockdown ---
     // If Unbound died during lockdown, DNS is now completely broken (resolv.conf
     // points to 127.0.0.1 but nothing is listening there, and iptables blocks
-    // all external DNS). Fail fast here rather than leaving the runner in a
-    // broken state that produces confusing downstream errors.
+    // all external DNS). Fail the step here so the cause is clear. The exit
+    // handler keeps the lockdown, so later steps may stall (see
+    // planExitCleanup).
     console.log("Verifying Unbound is still alive after iptables lockdown...");
     try {
         const pid = runQuiet("pgrep -n unbound");
@@ -628,11 +815,7 @@ async function main() {
 
     // --- Step 11: Lock down configuration files (best-effort) ---
     console.log("Locking down configuration files...");
-    for (const f of [
-        "/etc/unbound/unbound.conf",
-        "/etc/unbound/allowlist.conf",
-        "/etc/resolv.conf",
-    ]) {
+    for (const f of LOCKED_FILES) {
         try {
             run(`chattr +i ${f}`);
         } catch (_) {
@@ -646,30 +829,26 @@ async function main() {
     console.log(
         "Final DNS verification (system resolver → Unbound → upstream)...",
     );
-    const verifyResults = await mapWithConcurrency(
-        allDomains,
-        DNS_CONCURRENCY,
-        (domain) =>
-            digAsync([
-                stripWildcard(domain),
-                "A",
-                "+short",
-                "+timeout=5",
-                "+retry=1",
-            ]),
-    );
-    let verifyFailed = false;
-    allDomains.forEach((domain, i) => {
-        if (verifyResults[i]) {
-            console.log(`  ✓ ${domain}`);
-        } else {
-            console.log(
-                `  ✗ ${domain} (FAILED — DNS broken for this domain after lockdown)`,
-            );
-            verifyFailed = true;
-        }
+    const verifyNames = allDomains.map(stripWildcard);
+    const {failed, recovered} = await verifyDomains(verifyNames, {
+        lookup: async (name) =>
+            !!(await digAsync([name, "A", "+short", "+timeout=5", "+retry=1"])),
+        beforeRetry: (names) => console.log(`  Retrying: ${names.join(" ")}`),
     });
-    if (verifyFailed) {
+    const failedSet = new Set(failed);
+    const recoveredSet = new Set(recovered);
+    for (const name of new Set(verifyNames)) {
+        if (failedSet.has(name)) {
+            console.log(
+                `  ✗ ${name} (FAILED after ${VERIFY_ATTEMPTS} attempts — DNS broken for this domain after lockdown)`,
+            );
+        } else if (recoveredSet.has(name)) {
+            console.log(`  ✓ ${name} (after retry)`);
+        } else {
+            console.log(`  ✓ ${name}`);
+        }
+    }
+    if (failed.length > 0) {
         console.error(
             "ERROR: Post-lockdown DNS verification failed. Unbound log:",
         );
@@ -696,9 +875,14 @@ module.exports = {
     parseGithubActionsDomains,
     buildAllowlistLines,
     buildUnboundConf,
+    parseFallbackDns,
     loadAllowlistFile,
     stripWildcard,
     mapWithConcurrency,
+    verifyDomains,
+    planExitCleanup,
+    UNBOUND_MAX_NEGATIVE_TTL_S,
+    VERIFY_RETRY_DELAY_MS,
 };
 
 // Only run main when executed directly (not when require()'d by tests).

@@ -15,9 +15,14 @@ const {
     parseGithubActionsDomains,
     buildAllowlistLines,
     buildUnboundConf,
+    parseFallbackDns,
     loadAllowlistFile,
     stripWildcard,
     mapWithConcurrency,
+    verifyDomains,
+    planExitCleanup,
+    UNBOUND_MAX_NEGATIVE_TTL_S,
+    VERIFY_RETRY_DELAY_MS,
 } = require("./secure-network.js");
 
 // ---------------------------------------------------------------------------
@@ -544,6 +549,130 @@ describe("buildUnboundConf", () => {
         expect(result).toContain("forward-addr: 10.0.0.1");
         expect(result).toContain("forward-addr: 10.0.0.2");
     });
+
+    it("should use the given fallback IPs instead of Cloudflare", () => {
+        // Arrange
+        const upstreamIps = ["169.254.20.10"];
+
+        // Act
+        const result = buildUnboundConf(upstreamIps, ["9.9.9.9"]);
+
+        // Assert
+        expect(result).toContain("forward-addr: 9.9.9.9");
+        expect(result).not.toContain("forward-addr: 1.1.1.1");
+    });
+
+    it("should forward only to the upstream when there are no fallback IPs", () => {
+        // Arrange
+        const upstreamIps = ["169.254.20.10"];
+
+        // Act
+        const result = buildUnboundConf(upstreamIps, []);
+
+        // Assert
+        expect(result.match(/forward-addr:/g)).toEqual(["forward-addr:"]);
+    });
+
+    it("should not list an IP twice when the upstream is also a fallback", () => {
+        // Arrange
+        const upstreamIps = ["1.1.1.1"];
+
+        // Act
+        const result = buildUnboundConf(upstreamIps);
+
+        // Assert
+        expect(result.match(/forward-addr: 1\.1\.1\.1$/gm)).toHaveLength(1);
+    });
+
+    it("should cap how long negative answers are cached", () => {
+        // Arrange
+        const upstreamIps = ["10.0.0.1"];
+
+        // Act
+        const result = buildUnboundConf(upstreamIps);
+
+        // Assert
+        expect(result).toContain(
+            `cache-max-negative-ttl: ${UNBOUND_MAX_NEGATIVE_TTL_S}`,
+        );
+    });
+
+    it("should expire a negative answer before the first DNS check retry", () => {
+        // Arrange
+        const maxNegativeTtlMs = UNBOUND_MAX_NEGATIVE_TTL_S * 1000;
+
+        // Act
+        const expiresBeforeRetry = maxNegativeTtlMs < VERIFY_RETRY_DELAY_MS;
+
+        // Assert
+        expect(expiresBeforeRetry).toBe(true);
+    });
+
+    it("should not enable unbound-control", () => {
+        // Arrange
+        const upstreamIps = ["10.0.0.1"];
+
+        // Act
+        const result = buildUnboundConf(upstreamIps);
+
+        // Assert
+        expect(result).not.toContain("remote-control:");
+        expect(result).not.toContain("control-enable");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// parseFallbackDns
+// ---------------------------------------------------------------------------
+
+describe("parseFallbackDns", () => {
+    it.each([undefined, "", "   "])(
+        "should default to Cloudflare for %j",
+        (value) => {
+            // Arrange
+
+            // Act
+            const result = parseFallbackDns(value);
+
+            // Assert
+            expect(result).toEqual(["1.1.1.1", "1.0.0.1"]);
+        },
+    );
+
+    it.each(["none", "NONE", " none "])(
+        "should return no fallback for %j",
+        (value) => {
+            // Arrange
+
+            // Act
+            const result = parseFallbackDns(value);
+
+            // Assert
+            expect(result).toEqual([]);
+        },
+    );
+
+    it("should parse IPv4 and IPv6 addresses", () => {
+        // Arrange
+        const value = "9.9.9.9 2620:fe::fe\n149.112.112.112";
+
+        // Act
+        const result = parseFallbackDns(value);
+
+        // Assert
+        expect(result).toEqual(["9.9.9.9", "2620:fe::fe", "149.112.112.112"]);
+    });
+
+    it("should throw on a value that is not an IP address", () => {
+        // Arrange
+        const value = "1.1.1.1 dns.example.com";
+
+        // Act
+        const underTest = () => parseFallbackDns(value);
+
+        // Assert
+        expect(underTest).toThrow("dns.example.com");
+    });
 });
 
 // ---------------------------------------------------------------------------
@@ -734,4 +863,115 @@ describe("bundled github-meta.json", () => {
         // Assert
         expect(result).toContain('local-zone: "github.com" transparent');
     });
+});
+
+// ---------------------------------------------------------------------------
+// verifyDomains
+// ---------------------------------------------------------------------------
+
+describe("verifyDomains", () => {
+    const noSleep = () => Promise.resolve();
+
+    it("should look up each domain once when all succeed", async () => {
+        // Arrange
+        const lookup = vi.fn(async () => true);
+        const beforeRetry = vi.fn();
+
+        // Act
+        const result = await verifyDomains(["a.com", "b.com", "a.com"], {
+            lookup,
+            beforeRetry,
+            sleep: noSleep,
+        });
+
+        // Assert
+        expect(result).toEqual({failed: [], recovered: []});
+        expect(lookup).toHaveBeenCalledTimes(2);
+        expect(beforeRetry).not.toHaveBeenCalled();
+    });
+
+    it("should retry only the failed domains and report them as recovered", async () => {
+        // Arrange
+        const calls: Record<string, number> = {};
+        const lookup = async (d: string) => {
+            calls[d] = (calls[d] ?? 0) + 1;
+            return d !== "flaky.com" || calls[d] >= 2;
+        };
+        const beforeRetry = vi.fn();
+
+        // Act
+        const result = await verifyDomains(["ok.com", "flaky.com"], {
+            lookup,
+            beforeRetry,
+            sleep: noSleep,
+        });
+
+        // Assert
+        expect(result).toEqual({failed: [], recovered: ["flaky.com"]});
+        expect(calls).toEqual({"ok.com": 1, "flaky.com": 2});
+        expect(beforeRetry).toHaveBeenCalledWith(["flaky.com"]);
+    });
+
+    it("should fail a domain after the given number of attempts", async () => {
+        // Arrange
+        const lookup = vi.fn(async (d: string) => d !== "bad.com");
+
+        // Act
+        const result = await verifyDomains(["ok.com", "bad.com"], {
+            lookup,
+            attempts: 3,
+            sleep: noSleep,
+        });
+
+        // Assert
+        expect(result).toEqual({failed: ["bad.com"], recovered: []});
+        expect(lookup.mock.calls.filter(([d]) => d === "bad.com")).toHaveLength(
+            3,
+        );
+    });
+
+    it("should wait longer before each retry", async () => {
+        // Arrange
+        const sleep = vi.fn(() => Promise.resolve());
+
+        // Act
+        await verifyDomains(["bad.com"], {
+            lookup: async () => false,
+            attempts: 3,
+            delayMs: 100,
+            sleep,
+        });
+
+        // Assert
+        expect(sleep.mock.calls).toEqual([[100], [200]]);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// planExitCleanup
+// ---------------------------------------------------------------------------
+
+describe("planExitCleanup", () => {
+    it.each([
+        [0, false, false, "none"],
+        [0, true, false, "none"],
+        [0, true, true, "none"],
+        [1, false, false, "none"],
+        [1, true, false, "restore"],
+        [1, true, true, "keep-lockdown"],
+        [2, true, true, "keep-lockdown"],
+        [1, false, true, "keep-lockdown"],
+    ])(
+        "exit %d, backed up %s, lockdown started %s: %s",
+        (code, resolvConfBackedUp, lockdownStarted, expected) => {
+            // Arrange
+            const state = {resolvConfBackedUp, lockdownStarted};
+
+            // Act
+            const result = planExitCleanup(code, state);
+
+            // Assert
+            expect(result).toBe(expected);
+        },
+    );
 });
