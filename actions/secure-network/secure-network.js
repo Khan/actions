@@ -682,16 +682,9 @@ async function main() {
     console.log("Verifying Unbound is responding to queries...");
     let unboundReady = false;
     for (let i = 0; i < 5; i++) {
-        try {
-            const result = runQuiet(
-                "dig @127.0.0.1 github.com A +short +timeout=2 +retry=0",
-            );
-            if (result) {
-                unboundReady = true;
-                break;
-            }
-        } catch (_) {
-            /* not ready yet */
+        if (unboundAnswers()) {
+            unboundReady = true;
+            break;
         }
         await new Promise((r) => setTimeout(r, 1000));
     }
