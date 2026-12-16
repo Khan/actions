@@ -2,16 +2,14 @@
     "repository": "git@github.com:Khan/actions.git",
     "private": true,
     "scripts": {
-        "version-packages": "changeset version && node -r @swc-node/register utils/sync-workflow-versions.ts",
+        "version-packages": "changeset version",
         "lint": "eslint --ext .js,.mjs,.ts .",
         "fix": "pnpm run lint --fix",
-        "sync-canary": "node -r @swc-node/register utils/generate-canary.ts",
         "test": "vitest",
         "typecheck": "tsc --noEmit",
         "build": "tsc -p actions/tsconfig.json"
     },
     "devDependencies": {
-        "@anthropic-ai/claude-agent-sdk": "^0.3.219",
         "@changesets/cli": "^2.29.8",
         "@khanacademy/eslint-config": "^0.1.0",
         "@swc-node/register": "^1.11.1",
@@ -28,8 +26,7 @@
         "prettier": "^2.6.2",
         "typescript": "^5.9.3",
         "vitest": "^4.0.10",
-        "yaml": "^2.7.0",
-        "zod": "^4.4.3"
+        "yaml": "^2.7.0"
     },
     "packageManager": "pnpm@10.0.0+sha512.b8fef5494bd3fe4cbd4edabd0745df2ee5be3e4b0b8b08fa643aa3e4c6702ccc0f00d68fa8a8c9858a735a0032485a44990ed2810526c875e416f001b17df12b"
 }
